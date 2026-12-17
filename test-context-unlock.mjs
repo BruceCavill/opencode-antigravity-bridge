@@ -296,7 +296,15 @@ text_va = 0x100000
 text_off = 0x1000
 
 # 1. arm64 Gate 2: store.(*Store).AutoCompactWindow
-buf = bytearray(0x4000)
+def make_arm64_ac():
+    b = bytearray(0x4000)
+    struct.pack_into("<I", b, ac_off + 0x10, 0xF90047E0)  # str x0, [sp, #0x88]
+    struct.pack_into("<I", b, ac_off + 0x20, ap.encode_bl(ac_va + 0x20, text_va + 0x300))
+    struct.pack_into("<I", b, ac_off + 0x24, 0xB5000001 | ((0x3C // 4) << 5))  # cbnz x1, +0x3c -> 0x60
+    struct.pack_into("<I", b, ac_off + 0x38, ap.encode_bl(ac_va + 0x38, text_va + 0x400))
+    struct.pack_into("<III", b, ac_off + 0x68, 0xF85F83FD, 0xF84807FE, 0xD65F03C0)
+    return b
+
 funcs = {
     ap.FUNC_STORE_CW: (0x100, 0x40),
     ap.FUNC_STORE_CHOICE: (0x200, 0x60),
@@ -306,11 +314,7 @@ funcs = {
 }
 ac_off = text_off + 0x600
 ac_va = text_va + 0x600
-struct.pack_into("<I", buf, ac_off + 0x10, 0xF90047E0)  # str x0, [sp, #0x88]
-struct.pack_into("<I", buf, ac_off + 0x20, ap.encode_bl(ac_va + 0x20, text_va + 0x300))
-struct.pack_into("<I", buf, ac_off + 0x24, 0xB5000001 | ((0x3C // 4) << 5))  # cbnz x1, +0x3c -> 0x60
-struct.pack_into("<I", buf, ac_off + 0x38, ap.encode_bl(ac_va + 0x38, text_va + 0x400))
-struct.pack_into("<III", buf, ac_off + 0x68, 0xF85F83FD, 0xF84807FE, 0xD65F03C0)
+buf = make_arm64_ac()
 
 changed, msg = ap.patch_gate2_store(buf, funcs, text_va, text_off, "arm64")
 assert changed and ap.FUNC_STORE_AUTO_COMPACT in msg, (changed, msg)
@@ -319,35 +323,46 @@ assert ap.decode_bl_target(ac_va + 0x38, struct.unpack_from("<I", buf, ac_off + 
 changed2, msg2 = ap.patch_gate2_store(buf, funcs, text_va, text_off, "arm64")
 assert not changed2 and "already patched" in msg2, (changed2, msg2)
 
-# Unrecognized AutoCompactWindow must fail closed
-bad = bytearray(0x4000)
-try:
-    ap.patch_gate2_store(bad, funcs, text_va, text_off, "arm64")
-    raise AssertionError("expected PatchError")
-except ap.PatchError:
-    pass
+# Unrecognized layout, incoming branch into overwritten span, or indirect br must fail closed
+bad_branch = make_arm64_ac()
+struct.pack_into("<I", bad_branch, ac_off + 0x90, ap.encode_b(ac_va + 0x90, ac_va + 0x34))
+bad_indirect = make_arm64_ac()
+struct.pack_into("<I", bad_indirect, ac_off + 0x90, 0xD61F0000)  # br x0
+for bad in (bytearray(0x4000), bad_branch, bad_indirect):
+    try:
+        ap.patch_gate2_store(bad, funcs, text_va, text_off, "arm64")
+        raise AssertionError("expected PatchError")
+    except ap.PatchError:
+        pass
 
 # 2. x86-64 Gate 2: store.(*Store).AutoCompactWindow
-buf = bytearray(0x4000)
-struct.pack_into("<4sI", buf, ac_off + 0x10, b"\\x48\\x89\\x84\\x24", 0x80)  # movq %rax, 0x80(%rsp)
-buf[ac_off + 0x20:ac_off + 0x25] = b"\\xe8" + struct.pack("<i", (text_va + 0x300) - (ac_va + 0x25))
-buf[ac_off + 0x25:ac_off + 0x2A] = b"\\x48\\x85\\xdb\\x75\\x36"  # testq %rbx,%rbx ; jne +0x36 -> 0x60
-buf[ac_off + 0x40:ac_off + 0x45] = b"\\xe8" + struct.pack("<i", (text_va + 0x400) - (ac_va + 0x45))
-buf[ac_off + 0x68:ac_off + 0x6A] = b"\\xc9\\xc3"  # leave ; retq
+def make_x64_ac():
+    b = bytearray(b"\\x90" * 0x4000)
+    struct.pack_into("<4sI", b, ac_off + 0x10, b"\\x48\\x89\\x84\\x24", 0x80)  # movq %rax, 0x80(%rsp)
+    b[ac_off + 0x20:ac_off + 0x25] = b"\\xe8" + struct.pack("<i", (text_va + 0x300) - (ac_va + 0x25))
+    b[ac_off + 0x25:ac_off + 0x2A] = b"\\x48\\x85\\xdb\\x75\\x36"  # testq %rbx,%rbx ; jne +0x36 -> 0x60
+    b[ac_off + 0x40:ac_off + 0x45] = b"\\xe8" + struct.pack("<i", (text_va + 0x400) - (ac_va + 0x45))
+    b[ac_off + 0x68:ac_off + 0x6A] = b"\\xc9\\xc3"  # leave ; retq
+    return b
 
+buf = make_x64_ac()
 changed, msg = ap.patch_gate2_store(buf, funcs, text_va, text_off, "x86-64")
 assert changed and ap.FUNC_STORE_AUTO_COMPACT in msg, (changed, msg)
 assert buf[ac_off + 0x38:ac_off + 0x40] == b"\\x48\\x8b\\x84\\x24\\x80\\x00\\x00\\x00"
 assert buf[ac_off + 0x40:ac_off + 0x45] == b"\\xe8" + struct.pack("<i", (text_va + 0x200) - (ac_va + 0x45))
 assert buf[ac_off + 0x45:ac_off + 0x4B] == b"\\x31\\xc9\\x31\\xff\\xc9\\xc3"
+assert buf[ac_off + 0x4B:ac_off + 0x60] == b"\\x90" * (0x60 - 0x4B)
 changed2, msg2 = ap.patch_gate2_store(buf, funcs, text_va, text_off, "x86-64")
 assert not changed2 and "already patched" in msg2, (changed2, msg2)
 
-try:
-    ap.patch_gate2_store(bytearray(0x4000), funcs, text_va, text_off, "x86-64")
-    raise AssertionError("expected PatchError")
-except ap.PatchError:
-    pass
+bad_x64_branch = make_x64_ac()
+bad_x64_branch[ac_off + 0x80:ac_off + 0x82] = b"\\xeb" + struct.pack("<b", 0x38 - 0x82)  # jmp 0x38
+for bad in (bytearray(0x4000), bad_x64_branch):
+    try:
+        ap.patch_gate2_store(bad, funcs, text_va, text_off, "x86-64")
+        raise AssertionError("expected PatchError")
+    except ap.PatchError:
+        pass
 
 # 3. Gate 3B: config.applyCheckpointExperimentOverride (arm64 + x86-64 je rel8/rel32 + jne rel8)
 buf = bytearray(0x4000)
@@ -371,10 +386,10 @@ for mode in ("je8", "je32", "jne8"):
     buf[fn_off + 0x20:fn_off + 0x22] = b"\\x84\\xc0"
     if mode == "je8":
         buf[fn_off + 0x22:fn_off + 0x24] = b"\\x74\\x20"
-        buf[fn_off + 0x44:fn_off + 0x46] = b"\\xc9\\xc3"
+        buf[fn_off + 0x44:fn_off + 0x4B] = b"\\x48\\x8b\\x44\\x24\\x50\\xc9\\xc3"
     elif mode == "je32":
         buf[fn_off + 0x22:fn_off + 0x28] = b"\\x0f\\x84" + struct.pack("<i", 0x20)
-        buf[fn_off + 0x48:fn_off + 0x4A] = b"\\xc9\\xc3"
+        buf[fn_off + 0x48:fn_off + 0x4F] = b"\\x48\\x8b\\x44\\x24\\x50\\xc9\\xc3"
     else:
         buf[fn_off + 0x22:fn_off + 0x24] = b"\\x75\\x20"
     changed, msg = ap.patch_gate3b_exp_checkpoint(buf, g3_funcs, text_va, text_off, "x86-64")
@@ -382,18 +397,77 @@ for mode in ("je8", "je32", "jne8"):
     changed2, msg2 = ap.patch_gate3b_exp_checkpoint(buf, g3_funcs, text_va, text_off, "x86-64")
     assert not changed2 and "already patched" in msg2, (mode, changed2, msg2)
 
-# 4. EnvFix: arm64 1-hop helper calling os.Getenv
+# Gate 3B negative: je or jmp (rel8/rel32) whose target calls an override before returning must fail closed
+for bad_op, target_off in (
+    (b"\\x74\\x20", 0x44),
+    (b"\\xeb\\x20", 0x44),
+    (b"\\x0f\\x84" + struct.pack("<i", 0x20), 0x48),
+    (b"\\xe9" + struct.pack("<i", 0x21) + b"\\x90", 0x48),
+):
+    buf = bytearray(0x4000)
+    buf[fn_off + 0x10:fn_off + 0x15] = b"\\xe8" + struct.pack("<i", (text_va + 0x500) - (fn_va + 0x15))
+    buf[fn_off + 0x20:fn_off + 0x22] = b"\\x84\\xc0"
+    buf[fn_off + 0x22:fn_off + 0x22 + len(bad_op)] = bad_op
+    buf[fn_off + target_off:fn_off + target_off + 7] = b"\\xe8\\x00\\x00\\x00\\x00\\xc9\\xc3"  # callq ... ; leave ; retq
+    try:
+        ap.patch_gate3b_exp_checkpoint(buf, g3_funcs, text_va, text_off, "x86-64")
+        raise AssertionError("expected PatchError for override-calling target")
+    except ap.PatchError:
+        pass
+
+# 4. EnvFix: arm64 1-hop helper calling os.Getenv with ENV_NAME
+def write_arm64_getenv_call(buf, off, va, str_va, str_len, getenv_va):
+    words = (
+        ap.encode_adrp(0, va, str_va),
+        ap.encode_add_imm(0, 0, str_va & 0xFFF),
+        ap.encode_movz64(1, str_len),
+        ap.encode_bl(va + 12, getenv_va),
+    )
+    buf[off:off + 16] = b"".join(struct.pack("<I", w) for w in words)
+
+va_delta = text_va - text_off
+other_name = b"OTHER_ENV_AUTO_COMPACT_VALUE!"
+assert len(other_name) == len(ap.ENV_NAME)
+
 buf = bytearray(0x4000)
 buf[0x200:0x200 + len(ap.ENV_NAME)] = ap.ENV_NAME
+buf[0x240:0x240 + len(other_name)] = other_name
 env_funcs = {
     ap.FUNC_OVERRIDE: (0x300, 0x40),
     "strings.TrimSpace": (0x400, 0x40),
     "os.Getenv": (0x500, 0x40),
+    "store.AutoCompactOverrideSpec": (0x700, 0x40),
 }
 struct.pack_into("<I", buf, text_off + 0x308, ap.encode_bl(text_va + 0x308, text_va + 0x700))
-struct.pack_into("<I", buf, text_off + 0x70C, ap.encode_bl(text_va + 0x70C, text_va + 0x500))
+write_arm64_getenv_call(buf, text_off + 0x708, text_va + 0x708, va_delta + 0x200, len(ap.ENV_NAME), text_va + 0x500)
 changed, msg = ap.patch_env(buf, env_funcs, text_va, text_off, "arm64")
 assert not changed and "natively" in msg, (changed, msg)
+
+# EnvFix negative: short helper followed by adjacent function calling os.Getenv(ENV_NAME)
+short_funcs = dict(env_funcs)
+short_funcs["store.AutoCompactOverrideSpec"] = (0x700, 0x10)
+short_funcs["other.AdjacentFunc"] = (0x710, 0x40)
+buf_adj = bytearray(0x4000)
+buf_adj[0x200:0x200 + len(ap.ENV_NAME)] = ap.ENV_NAME
+struct.pack_into("<I", buf_adj, text_off + 0x308, ap.encode_bl(text_va + 0x308, text_va + 0x700))
+write_arm64_getenv_call(buf_adj, text_off + 0x710, text_va + 0x710, va_delta + 0x200, len(ap.ENV_NAME), text_va + 0x500)
+try:
+    ap.patch_env(buf_adj, short_funcs, text_va, text_off, "arm64")
+    raise AssertionError("expected PatchError for adjacent function os.Getenv")
+except ap.PatchError:
+    pass
+
+# EnvFix negative: helper calling os.Getenv with a different env var of the same length
+buf_other = bytearray(0x4000)
+buf_other[0x200:0x200 + len(ap.ENV_NAME)] = ap.ENV_NAME
+buf_other[0x240:0x240 + len(other_name)] = other_name
+struct.pack_into("<I", buf_other, text_off + 0x308, ap.encode_bl(text_va + 0x308, text_va + 0x700))
+write_arm64_getenv_call(buf_other, text_off + 0x708, text_va + 0x708, va_delta + 0x240, len(other_name), text_va + 0x500)
+try:
+    ap.patch_env(buf_other, env_funcs, text_va, text_off, "arm64")
+    raise AssertionError("expected PatchError for wrong env var name")
+except ap.PatchError:
+    pass
 `
   const res = spawnSync(python[0], [...python.slice(1), "-B", "-c", script, PATCHER.path], { encoding: "utf8" })
   assert.equal(res.status, 0, res.stderr || res.stdout)

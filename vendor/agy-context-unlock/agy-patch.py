@@ -522,6 +522,225 @@ def _try_arm64_rich_gate2(data, funcs, text_va, text_off):
     )
 
 
+def _arm64_has_branch_into(data, fn_off, fn_size, start_rel, end_rel):
+    for rel in range(0, fn_size, 4):
+        w = struct.unpack_from("<I", data, fn_off + rel)[0]
+        if (w & 0xFFFFFC1F) == 0xD61F0000:
+            return True
+        if (w & 0xFC000000) == 0x14000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            target = rel + imm * 4
+        elif (w & 0xFF000010) == 0x54000000 or (w & 0x7E000000) == 0x34000000:
+            target = rel + _decode_imm19(w) * 4
+        elif (w & 0x7E000000) == 0x36000000:
+            imm = (w >> 5) & 0x3FFF
+            if imm & 0x2000:
+                imm -= 0x4000
+            target = rel + imm * 4
+        else:
+            continue
+        if start_rel <= target < end_rel:
+            return True
+    return False
+
+
+def _x64_modrm_len(body, pos):
+    if pos >= len(body):
+        return None
+    modrm = body[pos]
+    mod = (modrm >> 6) & 3
+    reg = (modrm >> 3) & 7
+    rm = modrm & 7
+    n = 1
+    if mod != 3 and rm == 4:
+        if pos + n >= len(body):
+            return None
+        base = body[pos + n] & 7
+        n += 1
+        if mod == 0 and base == 5:
+            n += 4
+    elif mod == 0 and rm == 5:
+        n += 4
+    if mod == 1:
+        n += 1
+    elif mod == 2:
+        n += 4
+    if pos + n > len(body):
+        return None
+    return n, reg
+
+
+def _x64_branch_targets(body):
+    targets = []
+    pos = 0
+    end = len(body)
+    while pos < end:
+        has_66 = False
+        rex_w = False
+        while pos < end and body[pos] in (0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3):
+            if body[pos] == 0x66:
+                has_66 = True
+            pos += 1
+        if pos < end and 0x40 <= body[pos] <= 0x4F:
+            rex_w = bool(body[pos] & 8)
+            pos += 1
+        if pos >= end:
+            return None
+        op = body[pos]
+        pos += 1
+        imm_sz = 2 if (has_66 and not rex_w) else 4
+
+        if op == 0x0F:
+            if pos >= end:
+                return None
+            op2 = body[pos]
+            pos += 1
+            if 0x80 <= op2 <= 0x8F:
+                if pos + 4 > end:
+                    return None
+                disp = struct.unpack_from("<i", body, pos)[0]
+                pos += 4
+                targets.append(pos + disp)
+            elif op2 in (0x05, 0x0B, 0x31, 0x77, 0xA2) or (0xC8 <= op2 <= 0xCF):
+                pass
+            elif op2 == 0x38:
+                if pos >= end:
+                    return None
+                pos += 1
+                m = _x64_modrm_len(body, pos)
+                if m is None:
+                    return None
+                pos += m[0]
+            elif op2 == 0x3A:
+                if pos >= end:
+                    return None
+                pos += 1
+                m = _x64_modrm_len(body, pos)
+                if m is None or pos + m[0] + 1 > end:
+                    return None
+                pos += m[0] + 1
+            elif (
+                0x10 <= op2 <= 0x1F or 0x28 <= op2 <= 0x2F or 0x40 <= op2 <= 0x6F
+                or 0x74 <= op2 <= 0x76 or op2 in (0x7E, 0x7F, 0xA3, 0xA5, 0xAB, 0xAD, 0xAF, 0xC0, 0xC1)
+                or 0x90 <= op2 <= 0x9F or 0xB0 <= op2 <= 0xB7 or 0xBB <= op2 <= 0xBF
+                or 0xD1 <= op2 <= 0xFF
+            ):
+                m = _x64_modrm_len(body, pos)
+                if m is None:
+                    return None
+                pos += m[0]
+            elif op2 in (0x70, 0x71, 0x72, 0x73, 0xA4, 0xAC, 0xBA, 0xC2, 0xC4, 0xC5, 0xC6):
+                m = _x64_modrm_len(body, pos)
+                if m is None or pos + m[0] + 1 > end:
+                    return None
+                pos += m[0] + 1
+            else:
+                return None
+        elif op in (0xC4, 0xC5):
+            if op == 0xC5:
+                if pos + 2 > end:
+                    return None
+                map_sel = 1
+                vop = body[pos + 1]
+                pos += 2
+            else:
+                if pos + 3 > end:
+                    return None
+                map_sel = body[pos] & 0x1F
+                vop = body[pos + 2]
+                pos += 3
+            if vop != 0x77:
+                m = _x64_modrm_len(body, pos)
+                if m is None:
+                    return None
+                pos += m[0]
+                if map_sel == 3 or vop in (0x70, 0x71, 0x72, 0x73, 0xC2, 0xC4, 0xC5, 0xC6):
+                    if pos + 1 > end:
+                        return None
+                    pos += 1
+        elif op <= 0x3F:
+            low = op & 7
+            if low <= 3:
+                m = _x64_modrm_len(body, pos)
+                if m is None:
+                    return None
+                pos += m[0]
+            elif low == 4:
+                pos += 1
+            elif low == 5:
+                pos += imm_sz
+            else:
+                return None
+        elif (
+            0x50 <= op <= 0x5F or 0x90 <= op <= 0x99 or 0x9C <= op <= 0x9F
+            or 0xA4 <= op <= 0xA7 or 0xAA <= op <= 0xAF
+            or op in (0xC3, 0xC9, 0xCC, 0xF4) or 0xF8 <= op <= 0xFD
+        ):
+            pass
+        elif 0x70 <= op <= 0x7F or 0xE0 <= op <= 0xE3 or op == 0xEB:
+            if pos + 1 > end:
+                return None
+            disp = struct.unpack_from("<b", body, pos)[0]
+            pos += 1
+            targets.append(pos + disp)
+        elif op == 0xE9:
+            if pos + 4 > end:
+                return None
+            disp = struct.unpack_from("<i", body, pos)[0]
+            pos += 4
+            targets.append(pos + disp)
+        elif op == 0xE8:
+            pos += 4
+        elif op in (0x6A, 0xA8) or 0xB0 <= op <= 0xB7:
+            pos += 1
+        elif op == 0xC2:
+            pos += 2
+        elif op in (0x68, 0xA9):
+            pos += imm_sz
+        elif 0xB8 <= op <= 0xBF:
+            pos += 8 if rex_w else imm_sz
+        elif op in (0x63, 0xD0, 0xD1, 0xD2, 0xD3) or 0x84 <= op <= 0x8F:
+            m = _x64_modrm_len(body, pos)
+            if m is None:
+                return None
+            pos += m[0]
+        elif op in (0x6B, 0x80, 0x82, 0x83, 0xC0, 0xC1, 0xC6):
+            m = _x64_modrm_len(body, pos)
+            if m is None:
+                return None
+            pos += m[0] + 1
+        elif op in (0x69, 0x81, 0xC7):
+            m = _x64_modrm_len(body, pos)
+            if m is None:
+                return None
+            pos += m[0] + imm_sz
+        elif op in (0xF6, 0xF7):
+            m = _x64_modrm_len(body, pos)
+            if m is None:
+                return None
+            extra = (1 if op == 0xF6 else imm_sz) if m[1] in (0, 1) else 0
+            pos += m[0] + extra
+        elif op in (0xFE, 0xFF):
+            m = _x64_modrm_len(body, pos)
+            if m is None or (op == 0xFF and m[1] == 4):
+                return None
+            pos += m[0]
+        else:
+            return None
+        if pos > end:
+            return None
+    return targets
+
+
+def _x64_has_branch_into(body, start_rel, end_rel):
+    targets = _x64_branch_targets(body)
+    if targets is None:
+        return True
+    return any(start_rel <= t < end_rel for t in targets)
+
+
 def _try_arm64_auto_compact_gate2(data, funcs, text_va, text_off):
     """Patch store.(*Store).AutoCompactWindow (agy >= 1.5.32) on arm64.
 
@@ -619,6 +838,9 @@ def _try_arm64_auto_compact_gate2(data, funcs, text_va, text_off):
     )
 
     site = fn_off + patch_start_rel
+    patch_end_rel = patch_start_rel + len(patch_blob)
+    if _arm64_has_branch_into(data, fn_off, ac_size, patch_start_rel, patch_end_rel):
+        return False, False, ""
     if bytes(data[site:site + len(patch_blob)]) == patch_blob:
         return True, False, f"[Gate 2] {FUNC_STORE_AUTO_COMPACT}: already patched"
 
@@ -722,9 +944,12 @@ def _try_x64_auto_compact_gate2(data, funcs, text_va, text_off):
     nops_before = call_rel - patch_start_rel - len(load_rax_sp)
     call_choice = b"\xe8" + struct.pack("<i", ch_disp)
     tail = b"\x31\xc9\x31\xff\xc9\xc3"  # xorl %ecx,%ecx ; xorl %edi,%edi ; leave ; retq
-    patch_blob = (b"\x90" * nops_before) + load_rax_sp + call_choice + tail
+    nops_after = ov_ret_rel - (call_rel + 5 + len(tail))
+    patch_blob = (b"\x90" * nops_before) + load_rax_sp + call_choice + tail + (b"\x90" * nops_after)
 
     site = fn_off + patch_start_rel
+    if _x64_has_branch_into(body, patch_start_rel, ov_ret_rel):
+        return False, False, ""
     if bytes(data[site:site + len(patch_blob)]) == patch_blob:
         return True, False, f"[Gate 2] {FUNC_STORE_AUTO_COMPACT}: already patched"
 
@@ -860,6 +1085,32 @@ def patch_gate3a_checkpoint(data, funcs, text_va, text_off, arch):
 #          prevent CASCADE_USE_EXPERIMENT_CHECKPOINTER from resetting 256K
 # --------------------------------------------------------------------------
 
+def _is_x64_early_return_block(body, target):
+    if not (0 <= target < len(body)):
+        return False
+    pos = target
+    end = len(body)
+    for _ in range(6):
+        if pos >= end:
+            return False
+        b0 = body[pos]
+        if b0 == 0xC3:
+            return True
+        if b0 in (0xC9, 0x5D, 0x90):
+            pos += 1
+        elif pos + 5 <= end and body[pos:pos + 4] == b"\x48\x8b\x44\x24":
+            pos += 5
+        elif pos + 8 <= end and body[pos:pos + 4] == b"\x48\x8b\x84\x24":
+            pos += 8
+        elif pos + 4 <= end and body[pos:pos + 3] in (b"\x48\x8b\x45", b"\x48\x83\xc4"):
+            pos += 4
+        elif pos + 7 <= end and body[pos:pos + 3] in (b"\x48\x8b\x85", b"\x48\x81\xc4"):
+            pos += 7
+        else:
+            return False
+    return False
+
+
 def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
     target_sym = (
         FUNC_EXP_CHECKPOINT_HELPER
@@ -945,8 +1196,14 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
             continue
         if body[j_off:j_off + 2] == b"\x90\x90":
             return False, f"[Gate 3B] {target_sym}: already patched"
-        if body[j_off] == 0xEB or (j_off + 6 <= len(body) and body[j_off] == 0xE9 and body[j_off + 5] == 0x90):
-            return False, f"[Gate 3B] {target_sym}: already patched"
+        if body[j_off] == 0xEB:
+            rel8 = struct.unpack_from("<b", body, j_off + 1)[0]
+            if _is_x64_early_return_block(body, j_off + 2 + rel8):
+                return False, f"[Gate 3B] {target_sym}: already patched"
+        if j_off + 6 <= len(body) and body[j_off] == 0xE9 and body[j_off + 5] == 0x90:
+            rel32 = struct.unpack_from("<i", body, j_off + 1)[0]
+            if _is_x64_early_return_block(body, j_off + 5 + rel32):
+                return False, f"[Gate 3B] {target_sym}: already patched"
         if body[j_off] == 0x75:  # jne rel8
             data[fn_off + j_off:fn_off + j_off + 2] = b"\x90\x90"
             return True, (f"[Gate 3B] {target_sym}: bypassed HasFlag "
@@ -958,14 +1215,14 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
         if body[j_off] == 0x74:  # je rel8 -> jmp rel8 (branch skips override)
             rel8 = struct.unpack_from("<b", body, j_off + 1)[0]
             target = j_off + 2 + rel8
-            if 0 <= target < len(body) and b"\xc3" in body[target:min(len(body), target + 16)]:
+            if _is_x64_early_return_block(body, target):
                 data[fn_off + j_off] = 0xEB
                 return True, (f"[Gate 3B] {target_sym}: bypassed HasFlag "
                               f"override @ {fn_va + j_off:#x} (je -> jmp)")
         if j_off + 6 <= len(body) and body[j_off:j_off + 2] == b"\x0f\x84":  # je rel32 -> jmp rel32 + nop
             rel32 = struct.unpack_from("<i", body, j_off + 2)[0]
             target = j_off + 6 + rel32
-            if 0 <= target < len(body) and b"\xc3" in body[target:min(len(body), target + 16)]:
+            if _is_x64_early_return_block(body, target):
                 jmp_disp = target - (j_off + 5)
                 data[fn_off + j_off:fn_off + j_off + 6] = b"\xe9" + struct.pack("<i", jmp_disp) + b"\x90"
                 return True, (f"[Gate 3B] {target_sym}: bypassed HasFlag "
@@ -1275,6 +1532,53 @@ def patch_gate4b_oneharness_user_input(data, funcs, text_va, text_off, arch):
 # Bonus Patch 4 (arm64 optional): restore AGY_CLI_AUTO_COMPACT_OVERRIDE
 # --------------------------------------------------------------------------
 
+def _arm64_calls_getenv_with_name(data, body, fn_va, getenv_va, va_delta):
+    want_len_word = encode_movz64(1, len(ENV_NAME))
+    for rel in range(0, len(body) - 3, 4):
+        w = struct.unpack_from("<I", body, rel)[0]
+        if decode_bl_target(fn_va + rel, w) != getenv_va:
+            continue
+        x0_page = None
+        x0_add = None
+        x0_va = None
+        got_len = False
+        for prev in range(rel - 4, max(-4, rel - 28), -4):
+            pw = struct.unpack_from("<I", body, prev)[0]
+            if (
+                decode_bl_target(fn_va + prev, pw) is not None
+                or pw == 0xD65F03C0
+                or (pw & 0xFC000000) == 0x14000000
+                or (pw & 0xFF000010) == 0x54000000
+                or (pw & 0x7E000000) in (0x34000000, 0x36000000)
+            ):
+                break
+            if pw == want_len_word:
+                got_len = True
+            elif (pw & 0xFFC003FF) == 0x91000000 and x0_add is None and x0_va is None:
+                x0_add = (pw >> 10) & 0xFFF
+            elif (pw & 0x9F00001F) == 0x90000000 and x0_page is None and x0_va is None:
+                immlo = (pw >> 29) & 0x3
+                immhi = (pw >> 5) & 0x7FFFF
+                imm = (immhi << 2) | immlo
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                x0_page = ((fn_va + prev) & ~0xFFF) + (imm << 12)
+            elif (pw & 0x9F00001F) == 0x10000000 and x0_va is None and x0_page is None:
+                immlo = (pw >> 29) & 0x3
+                immhi = (pw >> 5) & 0x7FFFF
+                imm = (immhi << 2) | immlo
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                x0_va = fn_va + prev + imm
+        if x0_va is None and x0_page is not None:
+            x0_va = x0_page + (x0_add or 0)
+        if got_len and x0_va is not None:
+            str_off = x0_va - va_delta
+            if 0 <= str_off <= len(data) - len(ENV_NAME) and data[str_off:str_off + len(ENV_NAME)] == ENV_NAME:
+                return True
+    return False
+
+
 def patch_env(data, funcs, text_va, text_off, arch):
     if arch != "arm64":
         raise PatchError("env-var restore is arm64-only")
@@ -1289,26 +1593,29 @@ def patch_env(data, funcs, text_va, text_off, arch):
     name_off = data.find(ENV_NAME)
     if name_off < 0:
         raise PatchError("env var string missing from rodata")
-    target = text_va - text_off + name_off
+    va_delta = text_va - text_off
+    target = va_delta + name_off
     site_va = text_va + entryoff
 
     hits = [m.start() for m in re.finditer(re.escape(GETENV_STUB_ARM64), body)]
     if len(hits) != 1:
-        # Check if `bl os.Getenv` is already wired inside store.AutoCompactOverride (direct or 1-hop helper).
         getenv_va = text_va + funcs["os.Getenv"][0]
-        text_limit = text_va + (len(data) - text_off)
-        for rel in range(0, len(body) - 4, 4):
+        if _arm64_calls_getenv_with_name(data, body, site_va, getenv_va, va_delta):
+            return False, f"[EnvFix] {FUNC_OVERRIDE}: already patched"
+        funcs_by_entry = {f_entry: f_size for f_entry, f_size in funcs.values() if f_size > 0}
+        for rel in range(0, len(body) - 3, 4):
             w = struct.unpack_from("<I", body, rel)[0]
             callee_va = decode_bl_target(site_va + rel, w)
-            if callee_va == getenv_va:
-                return False, f"[EnvFix] {FUNC_OVERRIDE}: already patched"
-            if callee_va is not None and text_va <= callee_va < text_limit:
-                callee_off = text_off + (callee_va - text_va)
-                callee_body = data[callee_off:min(len(data), callee_off + 128)]
-                for c_rel in range(0, len(callee_body) - 4, 4):
-                    cw = struct.unpack_from("<I", callee_body, c_rel)[0]
-                    if decode_bl_target(callee_va + c_rel, cw) == getenv_va:
-                        return False, f"[EnvFix] {FUNC_OVERRIDE}: already reads {ENV_NAME.decode()} natively"
+            if callee_va is None:
+                continue
+            callee_entry = callee_va - text_va
+            callee_size = funcs_by_entry.get(callee_entry)
+            if not callee_size:
+                continue
+            callee_off = text_off + callee_entry
+            callee_body = data[callee_off:min(len(data), callee_off + callee_size)]
+            if _arm64_calls_getenv_with_name(data, callee_body, callee_va, getenv_va, va_delta):
+                return False, f"[EnvFix] {FUNC_OVERRIDE}: already reads {ENV_NAME.decode()} natively"
         raise PatchError(f"{FUNC_OVERRIDE}: expected 1 folded Getenv stub, found {len(hits)}")
 
     site = start + hits[0]

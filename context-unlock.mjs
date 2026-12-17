@@ -20,7 +20,7 @@ import { agyCandidates, agySpawnSpec, childEnv, wslDistro } from "./platform.mjs
 
 export const PATCHER = {
   path: fileURLToPath(new URL("./vendor/agy-context-unlock/agy-patch.py", import.meta.url)),
-  sha256: "e18e896c59de6c893900a71b6ca786de798e142ed5e30c46ef8e4ef9835f07be",
+  sha256: "f98b9c9b05939d0a874e4c3579a32d742e450f96cc197a5360e3d4ff444aeefd",
   commit: "0a90ec37c69430608084e33ebc2f891e328c9e89",
   verifiedAgy: "1.4.12 - 1.5.3 (upstream claim); 1.5.32 gates verified on macOS arm64 and Linux x86-64",
 }

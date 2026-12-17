@@ -8,7 +8,7 @@
 1-hop `os.Getenv` detection in `store.AutoCompactOverride`).
 
 - Copyright (c) 2026 lili-luo, MIT License (see `LICENSE` in this directory).
-- SHA-256: `e18e896c59de6c893900a71b6ca786de798e142ed5e30c46ef8e4ef9835f07be`
+- SHA-256: `f98b9c9b05939d0a874e4c3579a32d742e450f96cc197a5360e3d4ff444aeefd`
   (the bridge refuses to run the file if its hash differs).
 - Upstream claims end-to-end verification on agy 1.4.12 - 1.5.3. Local `1.5.32`
   adaptations were gate-verified (patch, idempotent re-check, and patched site
