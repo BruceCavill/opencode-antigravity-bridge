@@ -378,9 +378,10 @@ Magpie：agy 二进制在启动时选定，运行中的会话不会切换上下�
 `AGY_BRIDGE_CONTEXT_WINDOW` 可在模式上限内调整，GPT-OSS 仍最多为 131,072。
 选中托管副本后只应用 `AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES`，不再套用官方 agy 的
 180,000 字节上限。该声明只是客户端压缩策略，不是已验证的上限。**限制：**上游仅验证
-agy 1.4.12–1.5.3；本地对 1.5.4 和 1.5.9（macOS arm64）运行固定补丁器的 dry-run 均命中全部六个 gate。
-1.5.9 未生成实际补丁二进制，未进行大上下文推理；这些 dry-run 不扩大上游验证范围，
-1.5.4、1.5.9 及其他平台均未做端到端长上下文运行。
+agy 1.4.12–1.5.3；本地对 1.5.4 和 1.5.9（macOS arm64）的 dry-run 均命中全部六个 gate。
+随仓补丁脚本已针对 agy 1.5.32 适配 `store.(*Store).AutoCompactWindow` 与
+`config.applyCheckpointExperimentOverride`，并在官方 agy 1.5.32（macOS arm64 与 Linux x86-64）
+二进制上验证了全部六个 gate 的补丁与幂等复查；1.5.4、1.5.9、1.5.32 及其他平台均未做端到端长上下文推理测试。
 
 选择副本时会校验官方源文件和副本的 SHA-256。已发布副本按哈希复用，发布失败保留旧的
 manifest；旧副本留到显式 `context disable --purge` 才删除。普通 `disable` 仅关闭选择。

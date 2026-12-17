@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
@@ -62,12 +63,14 @@ test("client context declarations require managed unlock above 512K and honor sm
   }
 })
 
-test("the bundled patcher is the pinned, unmodified upstream file with its MIT license", () => {
+test("the bundled patcher matches its pinned SHA-256, provenance and MIT license", () => {
   assert.equal(sha256File(PATCHER.path), PATCHER.sha256)
   assert.equal(PATCHER.commit, "0a90ec37c69430608084e33ebc2f891e328c9e89")
   const dir = path.dirname(PATCHER.path)
   assert.match(fs.readFileSync(path.join(dir, "LICENSE"), "utf8"), /MIT License[\s\S]*Copyright \(c\) 2026 lili-luo/)
-  assert.match(fs.readFileSync(path.join(dir, "PROVENANCE.md"), "utf8"), /0a90ec37c69430608084e33ebc2f891e328c9e89/)
+  const provenance = fs.readFileSync(path.join(dir, "PROVENANCE.md"), "utf8")
+  assert.match(provenance, new RegExp(PATCHER.commit))
+  assert.match(provenance, new RegExp(PATCHER.sha256))
 })
 
 test("default is off and nothing is selected without an unlock", () => {
@@ -276,4 +279,122 @@ test("the CLI reports status, refuses safely and never touches the default when 
   assert.ok(lines.some(line => /context unlock: default/.test(line)))
   assert.ok(errors.some(line => /Python 3\.8\+ is required.*official agy was left unchanged/.test(line)), errors.join("|"))
   assert.equal(fs.readFileSync(agy, "utf8"), "OFFICIAL-AGY-v1")
+})
+
+test("agy-patch.py supports agy 1.5.32 Gate 2, Gate 3B and EnvFix on arm64 and x86-64", t => {
+  const python = (process.platform === "win32" ? [["py", "-3"], ["python"], ["python3"]] : [["python3"], ["python"]])
+    .find(([cmd, ...args]) => spawnSync(cmd, [...args, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)"], { encoding: "utf8" }).status === 0)
+  if (!python) return t.skip("Python 3.8+ not available")
+  const script = `
+import importlib.util, struct, sys
+
+spec = importlib.util.spec_from_file_location("agy_patch", sys.argv[1])
+ap = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ap)
+
+text_va = 0x100000
+text_off = 0x1000
+
+# 1. arm64 Gate 2: store.(*Store).AutoCompactWindow
+buf = bytearray(0x4000)
+funcs = {
+    ap.FUNC_STORE_CW: (0x100, 0x40),
+    ap.FUNC_STORE_CHOICE: (0x200, 0x60),
+    ap.FUNC_OVERRIDE: (0x300, 0x80),
+    ap.FUNC_STORE_MODEL_EFFORT: (0x400, 0x60),
+    ap.FUNC_STORE_AUTO_COMPACT: (0x600, 0x140),
+}
+ac_off = text_off + 0x600
+ac_va = text_va + 0x600
+struct.pack_into("<I", buf, ac_off + 0x10, 0xF90047E0)  # str x0, [sp, #0x88]
+struct.pack_into("<I", buf, ac_off + 0x20, ap.encode_bl(ac_va + 0x20, text_va + 0x300))
+struct.pack_into("<I", buf, ac_off + 0x24, 0xB5000001 | ((0x3C // 4) << 5))  # cbnz x1, +0x3c -> 0x60
+struct.pack_into("<I", buf, ac_off + 0x38, ap.encode_bl(ac_va + 0x38, text_va + 0x400))
+struct.pack_into("<III", buf, ac_off + 0x68, 0xF85F83FD, 0xF84807FE, 0xD65F03C0)
+
+changed, msg = ap.patch_gate2_store(buf, funcs, text_va, text_off, "arm64")
+assert changed and ap.FUNC_STORE_AUTO_COMPACT in msg, (changed, msg)
+assert struct.unpack_from("<I", buf, ac_off + 0x34)[0] == 0xF94047E0
+assert ap.decode_bl_target(ac_va + 0x38, struct.unpack_from("<I", buf, ac_off + 0x38)[0]) == text_va + 0x200
+changed2, msg2 = ap.patch_gate2_store(buf, funcs, text_va, text_off, "arm64")
+assert not changed2 and "already patched" in msg2, (changed2, msg2)
+
+# Unrecognized AutoCompactWindow must fail closed
+bad = bytearray(0x4000)
+try:
+    ap.patch_gate2_store(bad, funcs, text_va, text_off, "arm64")
+    raise AssertionError("expected PatchError")
+except ap.PatchError:
+    pass
+
+# 2. x86-64 Gate 2: store.(*Store).AutoCompactWindow
+buf = bytearray(0x4000)
+struct.pack_into("<4sI", buf, ac_off + 0x10, b"\\x48\\x89\\x84\\x24", 0x80)  # movq %rax, 0x80(%rsp)
+buf[ac_off + 0x20:ac_off + 0x25] = b"\\xe8" + struct.pack("<i", (text_va + 0x300) - (ac_va + 0x25))
+buf[ac_off + 0x25:ac_off + 0x2A] = b"\\x48\\x85\\xdb\\x75\\x36"  # testq %rbx,%rbx ; jne +0x36 -> 0x60
+buf[ac_off + 0x40:ac_off + 0x45] = b"\\xe8" + struct.pack("<i", (text_va + 0x400) - (ac_va + 0x45))
+buf[ac_off + 0x68:ac_off + 0x6A] = b"\\xc9\\xc3"  # leave ; retq
+
+changed, msg = ap.patch_gate2_store(buf, funcs, text_va, text_off, "x86-64")
+assert changed and ap.FUNC_STORE_AUTO_COMPACT in msg, (changed, msg)
+assert buf[ac_off + 0x38:ac_off + 0x40] == b"\\x48\\x8b\\x84\\x24\\x80\\x00\\x00\\x00"
+assert buf[ac_off + 0x40:ac_off + 0x45] == b"\\xe8" + struct.pack("<i", (text_va + 0x200) - (ac_va + 0x45))
+assert buf[ac_off + 0x45:ac_off + 0x4B] == b"\\x31\\xc9\\x31\\xff\\xc9\\xc3"
+changed2, msg2 = ap.patch_gate2_store(buf, funcs, text_va, text_off, "x86-64")
+assert not changed2 and "already patched" in msg2, (changed2, msg2)
+
+try:
+    ap.patch_gate2_store(bytearray(0x4000), funcs, text_va, text_off, "x86-64")
+    raise AssertionError("expected PatchError")
+except ap.PatchError:
+    pass
+
+# 3. Gate 3B: config.applyCheckpointExperimentOverride (arm64 + x86-64 je rel8/rel32 + jne rel8)
+buf = bytearray(0x4000)
+g3_funcs = {
+    ap.FUNC_EXP_CHECKPOINT_HELPER: (0x800, 0x100),
+    ap.FUNC_SELECT_EXP_KEY: (0x500, 0x40),
+}
+fn_off = text_off + 0x800
+fn_va = text_va + 0x800
+struct.pack_into("<I", buf, fn_off + 0x1C, ap.encode_bl(fn_va + 0x1C, text_va + 0x900))
+struct.pack_into("<I", buf, fn_off + 0x20, 0xB4000001 | ((0x10 // 4) << 5))  # cbz x1, +0x10 -> 0x30
+struct.pack_into("<II", buf, fn_off + 0x30, 0xF9402FE1, 0xAA0003E2)          # ldr x1, [sp,#0x58] ; mov x2, x0
+changed, msg = ap.patch_gate3b_exp_checkpoint(buf, g3_funcs, text_va, text_off, "arm64")
+assert changed and ap.FUNC_EXP_CHECKPOINT_HELPER in msg, (changed, msg)
+changed2, msg2 = ap.patch_gate3b_exp_checkpoint(buf, g3_funcs, text_va, text_off, "arm64")
+assert not changed2 and "already patched" in msg2, (changed2, msg2)
+
+for mode in ("je8", "je32", "jne8"):
+    buf = bytearray(0x4000)
+    buf[fn_off + 0x10:fn_off + 0x15] = b"\\xe8" + struct.pack("<i", (text_va + 0x500) - (fn_va + 0x15))
+    buf[fn_off + 0x20:fn_off + 0x22] = b"\\x84\\xc0"
+    if mode == "je8":
+        buf[fn_off + 0x22:fn_off + 0x24] = b"\\x74\\x20"
+        buf[fn_off + 0x44:fn_off + 0x46] = b"\\xc9\\xc3"
+    elif mode == "je32":
+        buf[fn_off + 0x22:fn_off + 0x28] = b"\\x0f\\x84" + struct.pack("<i", 0x20)
+        buf[fn_off + 0x48:fn_off + 0x4A] = b"\\xc9\\xc3"
+    else:
+        buf[fn_off + 0x22:fn_off + 0x24] = b"\\x75\\x20"
+    changed, msg = ap.patch_gate3b_exp_checkpoint(buf, g3_funcs, text_va, text_off, "x86-64")
+    assert changed and ap.FUNC_EXP_CHECKPOINT_HELPER in msg, (mode, changed, msg)
+    changed2, msg2 = ap.patch_gate3b_exp_checkpoint(buf, g3_funcs, text_va, text_off, "x86-64")
+    assert not changed2 and "already patched" in msg2, (mode, changed2, msg2)
+
+# 4. EnvFix: arm64 1-hop helper calling os.Getenv
+buf = bytearray(0x4000)
+buf[0x200:0x200 + len(ap.ENV_NAME)] = ap.ENV_NAME
+env_funcs = {
+    ap.FUNC_OVERRIDE: (0x300, 0x40),
+    "strings.TrimSpace": (0x400, 0x40),
+    "os.Getenv": (0x500, 0x40),
+}
+struct.pack_into("<I", buf, text_off + 0x308, ap.encode_bl(text_va + 0x308, text_va + 0x700))
+struct.pack_into("<I", buf, text_off + 0x70C, ap.encode_bl(text_va + 0x70C, text_va + 0x500))
+changed, msg = ap.patch_env(buf, env_funcs, text_va, text_off, "arm64")
+assert not changed and "natively" in msg, (changed, msg)
+`
+  const res = spawnSync(python[0], [...python.slice(1), "-B", "-c", script, PATCHER.path], { encoding: "utf8" })
+  assert.equal(res.status, 0, res.stderr || res.stdout)
 })

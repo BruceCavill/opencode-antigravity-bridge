@@ -2,8 +2,10 @@
 """Unlock all context-window gates in the agy CLI (plus optional env-var restore).
 
 Verified end-to-end on macOS (arm64), Linux (x86-64 & arm64), and Windows
-(x86-64 & arm64), agy 1.4.12 - 1.5.3. Container + Go pclntab locating supports
-Mach-O, ELF, and PE (arm64 & x86-64).
+(x86-64 & arm64), agy 1.4.12 - 1.5.3 (upstream). Adapted for agy 1.5.32
+(store.(*Store).AutoCompactWindow and config.applyCheckpointExperimentOverride),
+gate-verified on macOS arm64 and Linux x86-64. Container + Go pclntab locating
+supports Mach-O, ELF, and PE (arm64 & x86-64).
 
 Gate 1 -- model.SelectorModel.offersContextWindow
     Exposes /model -> Context: [Default] [256K] [512K] [900K] (Tab key) for all
@@ -75,9 +77,12 @@ ENV_NAME = b"AGY_CLI_AUTO_COMPACT_OVERRIDE"
 
 FUNC_OFFERS = "model.SelectorModel.offersContextWindow"
 FUNC_STORE_CW = "store.(*Store).ContextWindow"
+FUNC_STORE_AUTO_COMPACT = "store.(*Store).AutoCompactWindow"
+FUNC_STORE_MODEL_EFFORT = "store.ModelEffortDisplay"
 FUNC_STORE_CHOICE = "store.(*Store).ContextWindowChoice"
 FUNC_CHECKPOINT = "utils.GetCheckpointConfig"
 FUNC_EXP_CHECKPOINT = "config.applyFeatureProviderCheckpointOverrideConfig"
+FUNC_EXP_CHECKPOINT_HELPER = "config.applyCheckpointExperimentOverride"
 FUNC_SELECT_EXP_KEY = "config.selectCheckpointExperimentKey"
 FUNC_MAX_STEP_TOKENS = "chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep"
 FUNC_ONEHARNESS_STEP = "serializers.DefaultSerializer.stepToMessage"
@@ -109,6 +114,7 @@ PATCH_256K_X64 = bytes.fromhex("89d6") + b"\x90" * 12  # mov %edx, %esi + 12x no
 # Gate 4A step-type dispatch (USER_INPUT = 8 and 19) and return-value plumbing
 USER_INPUT_STEP_TYPES = (0x8, 0x13)
 MOV_X2_XZR = 0xAA1F03E2   # mov x2, xzr
+MOV_X3_XZR = 0xAA1F03E3   # mov x3, xzr
 MOV_X0_X2 = 0xAA0203E0    # mov x0, x2 (epilogue return-value setup)
 X64_ZERO_EAX = b"\x31\xc0"  # xor %eax, %eax
 
@@ -516,6 +522,219 @@ def _try_arm64_rich_gate2(data, funcs, text_va, text_off):
     )
 
 
+def _try_arm64_auto_compact_gate2(data, funcs, text_va, text_off):
+    """Patch store.(*Store).AutoCompactWindow (agy >= 1.5.32) on arm64.
+
+    In agy 1.5.32+, Store.ContextWindow is a thin wrapper around
+    Store.AutoCompactWindow() (window, overrideSpec string), and all callers
+    (Manager.syncContextWindow, EffectiveContextWindow, UI) call
+    AutoCompactWindow directly. Preserve AutoCompactOverride priority, then
+    replace the ModelEffortDisplay call at its exact PC (keeping Go PCDATA
+    stack maps valid) with a call to Store.ContextWindowChoice and return
+    (choice, "").
+
+    Returns (handled: bool, changed: bool, message: str).
+    """
+    needed = (FUNC_STORE_AUTO_COMPACT, FUNC_STORE_CHOICE, FUNC_OVERRIDE, FUNC_STORE_MODEL_EFFORT)
+    if any(sym not in funcs for sym in needed):
+        return False, False, ""
+
+    ac_entry, ac_size = funcs[FUNC_STORE_AUTO_COMPACT]
+    ch_entry, _ = funcs[FUNC_STORE_CHOICE]
+    ov_entry, _ = funcs[FUNC_OVERRIDE]
+    med_entry, _ = funcs[FUNC_STORE_MODEL_EFFORT]
+
+    fn_off = text_off + ac_entry
+    fn_va = text_va + ac_entry
+    ch_va = text_va + ch_entry
+    ov_va = text_va + ov_entry
+    med_va = text_va + med_entry
+
+    if ac_size < 0x100:
+        return False, False, ""
+
+    # 1. Locate `bl store.AutoCompactOverride` followed by `cbnz x1, <ov_ret>`
+    bl_ov_rel = None
+    for rel in range(0, ac_size - 24, 4):
+        w = struct.unpack_from("<I", data, fn_off + rel)[0]
+        if decode_bl_target(fn_va + rel, w) == ov_va:
+            bl_ov_rel = rel
+            break
+    if bl_ov_rel is None:
+        return False, False, ""
+
+    w_cbnz = struct.unpack_from("<I", data, fn_off + bl_ov_rel + 4)[0]
+    if (w_cbnz & 0xFF00001F) != 0xB5000001:  # cbnz x1, <ov_ret>
+        return False, False, ""
+    ov_ret_rel = bl_ov_rel + 4 + _decode_imm19(w_cbnz) * 4
+    if not (bl_ov_rel + 28 <= ov_ret_rel <= ac_size - 12):
+        return False, False, ""
+
+    # 2. Locate `str x0, [sp, #imm]` before `bl AutoCompactOverride` (receiver s *Store)
+    ldr_x0_sp = None
+    for rel in range(0, bl_ov_rel, 4):
+        w = struct.unpack_from("<I", data, fn_off + rel)[0]
+        if (w & 0xFFC003FF) == 0xF90003E0:
+            ldr_x0_sp = 0xF94003E0 | (w & 0x003FFC00)
+            break
+    if ldr_x0_sp is None:
+        return False, False, ""
+
+    # 3. Extract frame epilogue (`ldur x29, [sp, #-8] ; ldr x30, [sp], #frame ; ret`)
+    epi_w0 = epi_w1 = None
+    for rel in range(ov_ret_rel, min(ov_ret_rel + 0x40, ac_size - 8), 4):
+        w0, w1, w2 = struct.unpack_from("<III", data, fn_off + rel)
+        if w0 == 0xF85F83FD and (w1 & 0xFFE00FFF) == 0xF84007FE and w2 == 0xD65F03C0:
+            epi_w0, epi_w1 = w0, w1
+            break
+    if epi_w0 is None:
+        return False, False, ""
+
+    # 4. Find `bl store.ModelEffortDisplay` (or already-patched `bl ContextWindowChoice`)
+    patch_start_rel = bl_ov_rel + 8
+    bl_call_rel = None
+    for rel in range(patch_start_rel + 4, ov_ret_rel - 20, 4):
+        w = struct.unpack_from("<I", data, fn_off + rel)[0]
+        target = decode_bl_target(fn_va + rel, w)
+        if target in (med_va, ch_va):
+            bl_call_rel = rel
+            break
+    if bl_call_rel is None or bl_call_rel + 24 > ov_ret_rel:
+        return False, False, ""
+
+    nops_before = (bl_call_rel - 4 - patch_start_rel) // 4
+    bl_choice = encode_bl(fn_va + bl_call_rel, ch_va)
+    patch_blob = (
+        NOP_ARM64 * nops_before
+        + struct.pack(
+            "<IIIIIII",
+            ldr_x0_sp,
+            bl_choice,
+            MOV_X2_XZR,
+            MOV_X3_XZR,
+            epi_w0,
+            epi_w1,
+            0xD65F03C0,  # ret
+        )
+    )
+
+    site = fn_off + patch_start_rel
+    if bytes(data[site:site + len(patch_blob)]) == patch_blob:
+        return True, False, f"[Gate 2] {FUNC_STORE_AUTO_COMPACT}: already patched"
+
+    data[site:site + len(patch_blob)] = patch_blob
+    return True, True, (
+        f"[Gate 2] {FUNC_STORE_AUTO_COMPACT}: call {FUNC_STORE_CHOICE} "
+        f"@ {fn_va + bl_call_rel:#x}"
+    )
+
+
+def _try_x64_auto_compact_gate2(data, funcs, text_va, text_off):
+    """Patch store.(*Store).AutoCompactWindow (agy >= 1.5.32) on x86-64.
+
+    Mirrors _try_arm64_auto_compact_gate2: preserves AutoCompactOverride
+    priority, then replaces the ModelEffortDisplay call at its exact PC
+    (keeping Go PCDATA stack maps valid) with a call to
+    Store.ContextWindowChoice and returns (choice, "").
+
+    Returns (handled: bool, changed: bool, message: str).
+    """
+    needed = (FUNC_STORE_AUTO_COMPACT, FUNC_STORE_CHOICE, FUNC_OVERRIDE, FUNC_STORE_MODEL_EFFORT)
+    if any(sym not in funcs for sym in needed):
+        return False, False, ""
+
+    ac_entry, ac_size = funcs[FUNC_STORE_AUTO_COMPACT]
+    ch_entry, _ = funcs[FUNC_STORE_CHOICE]
+    ov_entry, _ = funcs[FUNC_OVERRIDE]
+    med_entry, _ = funcs[FUNC_STORE_MODEL_EFFORT]
+
+    fn_off = text_off + ac_entry
+    fn_va = text_va + ac_entry
+    ch_va = text_va + ch_entry
+    ov_va = text_va + ov_entry
+    med_va = text_va + med_entry
+
+    if ac_size < 0x100:
+        return False, False, ""
+
+    body = bytes(data[fn_off:fn_off + ac_size])
+
+    # 1. Locate `callq store.AutoCompactOverride ; testq %rbx,%rbx ; jne <ov_ret>`
+    call_ov_rel = patch_start_rel = ov_ret_rel = None
+    for rel in range(0, ac_size - 16):
+        if body[rel] != 0xE8:
+            continue
+        disp = struct.unpack_from("<i", body, rel + 1)[0]
+        if fn_va + rel + 5 + disp != ov_va:
+            continue
+        if body[rel + 5:rel + 8] != b"\x48\x85\xdb":  # testq %rbx, %rbx
+            continue
+        j_off = rel + 8
+        if body[j_off] == 0x75:  # jne rel8
+            call_ov_rel = rel
+            patch_start_rel = j_off + 2
+            ov_ret_rel = patch_start_rel + struct.unpack_from("<b", body, j_off + 1)[0]
+            break
+        if j_off + 6 <= ac_size and body[j_off:j_off + 2] == b"\x0f\x85":  # jne rel32
+            call_ov_rel = rel
+            patch_start_rel = j_off + 6
+            ov_ret_rel = patch_start_rel + struct.unpack_from("<i", body, j_off + 2)[0]
+            break
+    if call_ov_rel is None or not (patch_start_rel + 16 <= ov_ret_rel <= ac_size - 2):
+        return False, False, ""
+
+    # 2. Confirm frame epilogue (`leave ; retq`) in the override return block
+    if b"\xc9\xc3" not in body[ov_ret_rel:min(ov_ret_rel + 0x40, ac_size)]:
+        return False, False, ""
+
+    # 3. Locate receiver spill `movq %rax, disp(%rsp)` before `callq AutoCompactOverride`
+    load_rax_sp = None
+    for rel in range(0, call_ov_rel - 4):
+        if rel + 8 <= call_ov_rel and body[rel:rel + 4] == b"\x48\x89\x84\x24":
+            disp = struct.unpack_from("<i", body, rel + 4)[0]
+            if 0 < disp < 0x400 and disp % 8 == 0:
+                load_rax_sp = b"\x48\x8b\x84\x24" + body[rel + 4:rel + 8]
+                break
+        if rel + 5 <= call_ov_rel and body[rel:rel + 4] == b"\x48\x89\x44\x24":
+            disp = body[rel + 4]
+            if 0 < disp < 0x80 and disp % 8 == 0:
+                load_rax_sp = b"\x48\x8b\x44\x24" + body[rel + 4:rel + 5]
+                break
+    if load_rax_sp is None:
+        return False, False, ""
+
+    # 4. Find `callq store.ModelEffortDisplay` (or already-patched `callq ContextWindowChoice`)
+    call_rel = None
+    for rel in range(patch_start_rel + len(load_rax_sp), ov_ret_rel - 10):
+        if body[rel] != 0xE8:
+            continue
+        disp = struct.unpack_from("<i", body, rel + 1)[0]
+        if fn_va + rel + 5 + disp in (med_va, ch_va):
+            call_rel = rel
+            break
+    if call_rel is None:
+        return False, False, ""
+
+    ch_disp = ch_va - (fn_va + call_rel + 5)
+    if not -(1 << 31) <= ch_disp < (1 << 31):
+        raise PatchError("callq rel32 out of range for Store.ContextWindowChoice")
+
+    nops_before = call_rel - patch_start_rel - len(load_rax_sp)
+    call_choice = b"\xe8" + struct.pack("<i", ch_disp)
+    tail = b"\x31\xc9\x31\xff\xc9\xc3"  # xorl %ecx,%ecx ; xorl %edi,%edi ; leave ; retq
+    patch_blob = (b"\x90" * nops_before) + load_rax_sp + call_choice + tail
+
+    site = fn_off + patch_start_rel
+    if bytes(data[site:site + len(patch_blob)]) == patch_blob:
+        return True, False, f"[Gate 2] {FUNC_STORE_AUTO_COMPACT}: already patched"
+
+    data[site:site + len(patch_blob)] = patch_blob
+    return True, True, (
+        f"[Gate 2] {FUNC_STORE_AUTO_COMPACT}: call {FUNC_STORE_CHOICE} "
+        f"@ {fn_va + call_rel:#x}"
+    )
+
+
 def patch_gate2_store(data, funcs, text_va, text_off, arch):
     for sym in (FUNC_STORE_CW, FUNC_STORE_CHOICE):
         if sym not in funcs:
@@ -528,6 +747,11 @@ def patch_gate2_store(data, funcs, text_va, text_off, arch):
     ch_va = text_va + ch_entry
 
     if arch == "arm64":
+        if FUNC_STORE_AUTO_COMPACT in funcs:
+            handled, changed, msg = _try_arm64_auto_compact_gate2(data, funcs, text_va, text_off)
+            if handled:
+                return changed, msg
+            raise PatchError(f"{FUNC_STORE_AUTO_COMPACT}: arm64 override site not found")
         entry_jmp = struct.pack("<I", encode_b(fn_va, ch_va))
         if bytes(data[fn_off:fn_off + 4]) == entry_jmp:
             return False, f"[Gate 2] {FUNC_STORE_CW}: already patched (entry jump)"
@@ -537,6 +761,12 @@ def patch_gate2_store(data, funcs, text_va, text_off, arch):
         data[fn_off:fn_off + 4] = entry_jmp
         return True, (f"[Gate 2] {FUNC_STORE_CW}: entry {fn_va:#x} -> "
                       f"b {FUNC_STORE_CHOICE} ({entry_jmp.hex(' ')})")
+
+    if FUNC_STORE_AUTO_COMPACT in funcs:
+        handled, changed, msg = _try_x64_auto_compact_gate2(data, funcs, text_va, text_off)
+        if handled:
+            return changed, msg
+        raise PatchError(f"{FUNC_STORE_AUTO_COMPACT}: x86-64 override site not found")
 
     # x86-64: 5-byte jmp rel32 at entry -> ContextWindowChoice (%rax receiver intact)
     rel32 = ch_va - (fn_va + 5)
@@ -631,9 +861,14 @@ def patch_gate3a_checkpoint(data, funcs, text_va, text_off, arch):
 # --------------------------------------------------------------------------
 
 def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
-    if FUNC_EXP_CHECKPOINT not in funcs:
+    target_sym = (
+        FUNC_EXP_CHECKPOINT_HELPER
+        if FUNC_EXP_CHECKPOINT_HELPER in funcs
+        else FUNC_EXP_CHECKPOINT
+    )
+    if target_sym not in funcs:
         raise PatchError(f"symbol not found: {FUNC_EXP_CHECKPOINT}")
-    entryoff, size = funcs[FUNC_EXP_CHECKPOINT]
+    entryoff, size = funcs[target_sym]
     if size == 0:
         size = 0x200
     fn_off = text_off + entryoff
@@ -647,7 +882,7 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
             if (w_prev & 0xFC000000) != 0x94000000:
                 continue
             if (w0 & 0xFF00001F) == 0xB4000000 and w1 == 0xB9000C1F:
-                return False, f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: already patched"
+                return False, f"[Gate 3B] {target_sym}: already patched"
             if (w0 & 0xFF00001F) != 0xB4000001:  # cbz x1, <merge_prep>
                 continue
             imm19 = (w0 >> 5) & 0x7FFFF
@@ -666,7 +901,7 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
                 )
                 data[fn_off + rel:fn_off + rel + span] = blob
                 return True, (
-                    f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: zeroed expCp.MaxTokenLimit "
+                    f"[Gate 3B] {target_sym}: zeroed expCp.MaxTokenLimit "
                     f"@ {fn_va + rel:#x} (cbz x0 + str wzr,[x0,#0xc])"
                 )
 
@@ -682,14 +917,14 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
                     if (wb & 0xFFFFFC1F) != 0xD63F0000:  # blr xR
                         continue
                     if wn == 0xD503201F:
-                        return False, f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: already patched"
+                        return False, f"[Gate 3B] {target_sym}: already patched"
                     if (wn & 0xFFFE001F) == 0x37000000 or (wn & 0x7F00001F) == 0x35000000:
                         data[fn_off + scan + 4:fn_off + scan + 8] = NOP_ARM64
                         return True, (
-                            f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: bypassed HasFlag "
+                            f"[Gate 3B] {target_sym}: bypassed HasFlag "
                             f"override @ {fn_va + scan + 4:#x}"
                         )
-        raise PatchError(f"{FUNC_EXP_CHECKPOINT}: arm64 override site not found")
+        raise PatchError(f"{target_sym}: arm64 override site not found")
 
     # x86-64: bypass HasFlag(expKey) `test %al,%al ; jne ...` after selectCheckpointExperimentKey
     if FUNC_SELECT_EXP_KEY not in funcs:
@@ -706,17 +941,36 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
         if t_idx < 0:
             continue
         j_off = rel + 5 + t_idx + 2
+        if j_off + 2 > len(body):
+            continue
         if body[j_off:j_off + 2] == b"\x90\x90":
-            return False, f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: already patched"
+            return False, f"[Gate 3B] {target_sym}: already patched"
+        if body[j_off] == 0xEB or (j_off + 6 <= len(body) and body[j_off] == 0xE9 and body[j_off + 5] == 0x90):
+            return False, f"[Gate 3B] {target_sym}: already patched"
         if body[j_off] == 0x75:  # jne rel8
             data[fn_off + j_off:fn_off + j_off + 2] = b"\x90\x90"
-            return True, (f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: bypassed HasFlag "
+            return True, (f"[Gate 3B] {target_sym}: bypassed HasFlag "
                           f"override @ {fn_va + j_off:#x} (2x nop)")
         if body[j_off:j_off + 2] == b"\x0f\x85":  # jne rel32
             data[fn_off + j_off:fn_off + j_off + 6] = b"\x90" * 6
-            return True, (f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: bypassed HasFlag "
+            return True, (f"[Gate 3B] {target_sym}: bypassed HasFlag "
                           f"override @ {fn_va + j_off:#x} (6x nop)")
-    raise PatchError(f"{FUNC_EXP_CHECKPOINT}: x86-64 override site not found")
+        if body[j_off] == 0x74:  # je rel8 -> jmp rel8 (branch skips override)
+            rel8 = struct.unpack_from("<b", body, j_off + 1)[0]
+            target = j_off + 2 + rel8
+            if 0 <= target < len(body) and b"\xc3" in body[target:min(len(body), target + 16)]:
+                data[fn_off + j_off] = 0xEB
+                return True, (f"[Gate 3B] {target_sym}: bypassed HasFlag "
+                              f"override @ {fn_va + j_off:#x} (je -> jmp)")
+        if j_off + 6 <= len(body) and body[j_off:j_off + 2] == b"\x0f\x84":  # je rel32 -> jmp rel32 + nop
+            rel32 = struct.unpack_from("<i", body, j_off + 2)[0]
+            target = j_off + 6 + rel32
+            if 0 <= target < len(body) and b"\xc3" in body[target:min(len(body), target + 16)]:
+                jmp_disp = target - (j_off + 5)
+                data[fn_off + j_off:fn_off + j_off + 6] = b"\xe9" + struct.pack("<i", jmp_disp) + b"\x90"
+                return True, (f"[Gate 3B] {target_sym}: bypassed HasFlag "
+                              f"override @ {fn_va + j_off:#x} (je -> jmp)")
+    raise PatchError(f"{target_sym}: x86-64 override site not found")
 
 
 # --------------------------------------------------------------------------
@@ -1040,12 +1294,21 @@ def patch_env(data, funcs, text_va, text_off, arch):
 
     hits = [m.start() for m in re.finditer(re.escape(GETENV_STUB_ARM64), body)]
     if len(hits) != 1:
-        # Check if `bl os.Getenv` is already wired inside store.AutoCompactOverride
+        # Check if `bl os.Getenv` is already wired inside store.AutoCompactOverride (direct or 1-hop helper).
         getenv_va = text_va + funcs["os.Getenv"][0]
+        text_limit = text_va + (len(data) - text_off)
         for rel in range(0, len(body) - 4, 4):
             w = struct.unpack_from("<I", body, rel)[0]
-            if decode_bl_target(site_va + rel, w) == getenv_va:
+            callee_va = decode_bl_target(site_va + rel, w)
+            if callee_va == getenv_va:
                 return False, f"[EnvFix] {FUNC_OVERRIDE}: already patched"
+            if callee_va is not None and text_va <= callee_va < text_limit:
+                callee_off = text_off + (callee_va - text_va)
+                callee_body = data[callee_off:min(len(data), callee_off + 128)]
+                for c_rel in range(0, len(callee_body) - 4, 4):
+                    cw = struct.unpack_from("<I", callee_body, c_rel)[0]
+                    if decode_bl_target(callee_va + c_rel, cw) == getenv_va:
+                        return False, f"[EnvFix] {FUNC_OVERRIDE}: already reads {ENV_NAME.decode()} natively"
         raise PatchError(f"{FUNC_OVERRIDE}: expected 1 folded Getenv stub, found {len(hits)}")
 
     site = start + hits[0]
@@ -1269,9 +1532,11 @@ def main():
     inspect_syms = (
         FUNC_OFFERS,
         FUNC_STORE_CW,
+        FUNC_STORE_AUTO_COMPACT,
         FUNC_STORE_CHOICE,
         FUNC_CHECKPOINT,
         FUNC_EXP_CHECKPOINT,
+        FUNC_EXP_CHECKPOINT_HELPER,
         FUNC_MAX_STEP_TOKENS,
         FUNC_ONEHARNESS_STEP,
         FUNC_OVERRIDE,

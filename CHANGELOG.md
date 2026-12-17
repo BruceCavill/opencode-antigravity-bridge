@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.4
+
+- Adapt the vendored `agy-context-unlock` patcher (`vendor/agy-context-unlock/agy-patch.py`) and pinned SHA-256 for `agy 1.5.32`: patch Gate 2 in `store.(*Store).AutoCompactWindow` (arm64 and x86-64, preserving `AutoCompactOverride` priority and Go PCDATA call sites), target `config.applyCheckpointExperimentOverride` for Gate 3B (supporting the inverted x86-64 `je` branch), and recognize arm64 1-hop `os.Getenv` helpers in `store.AutoCompactOverride`.
+
 ## 0.9.3
 
 - Return agy’s standalone quota and model-capacity warnings as structured 429 and 503 errors. Magpie can try the next routing candidate when the warning arrives before any answer text.

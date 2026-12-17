@@ -867,11 +867,12 @@ the mode ceiling, and GPT-OSS stays at 131,072. With the managed copy selected,
 the bridge applies only `AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES`
 instead of the 180,000-byte official-agy clamp. The declared window is a client
 compaction policy, not a verified limit. **Limits:** upstream verified the patch
-on agy 1.4.12-1.5.3 only. Local dry-runs of the pinned script on 1.5.4 and 1.5.9
-(macOS arm64) matched all six gates. No actual patched 1.5.9 binary was created
-and no large-context inference was tested. These dry-runs do not extend the
-upstream validation range; no end-to-end long-context run has been done for
-1.5.4, 1.5.9 or on any other platform.
+on agy 1.4.12-1.5.3 only. Local dry-runs on 1.5.4 and 1.5.9 (macOS arm64) matched
+all six gates. The vendored patcher includes local adaptations for agy 1.5.32
+(`store.(*Store).AutoCompactWindow` and `config.applyCheckpointExperimentOverride`);
+all six gates and idempotent re-checks were verified on official agy 1.5.32
+binaries (macOS arm64 and Linux x86-64). No end-to-end long-context inference run
+has been performed for 1.5.4, 1.5.9, 1.5.32, or other platforms.
 
 Selection verifies the SHA-256 of both the official source and the managed copy.
 Published copies are reused by hash; failed publication preserves the previous

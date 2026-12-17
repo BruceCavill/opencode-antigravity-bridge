@@ -20,9 +20,9 @@ import { agyCandidates, agySpawnSpec, childEnv, wslDistro } from "./platform.mjs
 
 export const PATCHER = {
   path: fileURLToPath(new URL("./vendor/agy-context-unlock/agy-patch.py", import.meta.url)),
-  sha256: "6c4edf9e4b86166abae4409d879faabe8f1e28a52d5c97d778b4e48bda46c413",
+  sha256: "e18e896c59de6c893900a71b6ca786de798e142ed5e30c46ef8e4ef9835f07be",
   commit: "0a90ec37c69430608084e33ebc2f891e328c9e89",
-  verifiedAgy: "1.4.12 - 1.5.3 (upstream claim; not re-verified end-to-end here)",
+  verifiedAgy: "1.4.12 - 1.5.3 (upstream claim); 1.5.32 gates verified on macOS arm64 and Linux x86-64",
 }
 // Every one of these gates must be applied and re-checked on the copy.
 export const REQUIRED_GATES = ["1", "2", "3A", "3B", "4A", "4B"]
